@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Discord 自由翻译</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="Logo" class="brand-icon">
+        <div>
+          <div class="brand-title">
+            Discord 自由翻译
+            <span class="free-tag">免费 + API</span>
+          </div>
+          <div class="brand-sub">Google / Edge / DeepSeek / DeepL</div>
+        </div>
+      </div>
+      <label class="switch" title="全局开关">
+        <input type="checkbox" id="enabledToggle">
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <!-- Two-Tab Navigation -->
+    <nav class="tabs" role="tablist">
+      <button type="button" class="tab-btn active" id="tabGeneralBtn" data-tab="general">常规翻译</button>
+      <button type="button" class="tab-btn" id="tabApiBtn" data-tab="api">
+        API 接口（DeepSeek 等）
+        <span class="tab-dot" id="apiReadyDot" hidden></span>
+      </button>
+    </nav>
+
+    <!-- ==================== TAB 1: GENERAL ==================== -->
+    <div class="tab-panel" id="panelGeneral">
+      <!-- Active Discord Channel Quick Controls -->
+      <section class="card channel-card" id="channelCard" hidden>
+        <div class="channel-top">
+          <div>
+            <div class="channel-name" id="channelName">当前频道</div>
+            <div class="channel-meta" id="channelMeta">检测中...</div>
+          </div>
+          <button type="button" class="btn btn-sm" id="toggleChannelBtn">暂停本频道</button>
+        </div>
+        <div class="channel-actions">
+          <button type="button" class="btn btn-sm btn-ghost" id="retranslateBtn">重新翻译当前页</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="openInputBtn">输入框翻译 (Alt+T)</button>
+        </div>
+      </section>
+
+      <!-- Core Translation Settings -->
+      <section class="card">
+        <div class="field-row">
+          <label class="field-label" for="modeSelect">翻译模式</label>
+          <select id="modeSelect" class="control">
+            <option value="auto">自动双语翻译（推荐）</option>
+            <option value="manual">仅手动点击「译」翻译</option>
+          </select>
+        </div>
+
+        <div class="field-row">
+          <label class="field-label" for="targetLangSelect">译文语言</label>
+          <select id="targetLangSelect" class="control"></select>
+        </div>
+
+        <div class="field-row">
+          <label class="field-label" for="engineSelect">翻译引擎</label>
+          <select id="engineSelect" class="control"></select>
+        </div>
+
+        <!-- Inline status bar when an API engine is selected -->
+        <div class="api-status-banner" id="engineApiBanner" hidden>
+          <span id="engineApiBannerText"></span>
+          <button type="button" class="link-btn" id="gotoApiConfigBtn">配置 API →</button>
+        </div>
+      </section>
+
+      <!-- Display & Outgoing Input Settings -->
+      <section class="card">
+        <label class="toggle-row">
+          <span>跳过已是目标语言的消息</span>
+          <input type="checkbox" id="skipSameLangCheck">
+        </label>
+        <label class="toggle-row">
+          <span>译文前显示语言/引擎徽章（如 VI / DS）</span>
+          <input type="checkbox" id="showBadgeCheck">
+        </label>
+        <label class="toggle-row">
+          <span>悬停消息显示手动「译」按钮</span>
+          <input type="checkbox" id="showHoverBtnCheck">
+        </label>
+        <label class="toggle-row">
+          <span>启用发消息翻译按钮与 Alt+T 快捷键</span>
+          <input type="checkbox" id="enableInputTransCheck">
+        </label>
+
+        <div class="field-row compact-top">
+          <label class="field-label" for="sendTargetLangSelect">发消息译为</label>
+          <select id="sendTargetLangSelect" class="control"></select>
+        </div>
+      </section>
+
+      <!-- Test & Cache Bar -->
+      <section class="card">
+        <div class="test-bar">
+          <button type="button" class="btn btn-primary btn-sm" id="testBtn">测试当前引擎</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="clearCacheBtn">清空缓存</button>
+        </div>
+        <div class="test-output" id="testOutput" hidden></div>
+        <div class="stats-line" id="statsLine">缓存统计加载中...</div>
+      </section>
+    </div>
+
+    <!-- ==================== TAB 2: API PROVIDERS ==================== -->
+    <div class="tab-panel" id="panelApi" hidden>
+      <section class="card">
+        <div class="section-title">选择 API 服务商（每个接口独立保存配置）</div>
+        <div class="provider-grid" id="providerGrid"></div>
+        <div class="provider-hint" id="providerHint"></div>
+      </section>
+
+      <section class="card">
+        <div class="field-col">
+          <label class="mini-label" for="apiKeyInput">API Key</label>
+          <div class="input-group">
+            <input type="password" id="apiKeyInput" class="control" autocomplete="off" placeholder="sk-...">
+            <button type="button" class="btn btn-sm btn-ghost eye-btn" id="toggleKeyVisBtn" title="显示或隐藏 Key">显示</button>
+          </div>
+        </div>
+
+        <div class="field-col">
+          <label class="mini-label" for="apiBaseUrlInput">API Base URL（官方已预填，支持中转站）</label>
+          <input type="text" id="apiBaseUrlInput" class="control" placeholder="https://api.deepseek.com/v1">
+        </div>
+
+        <div class="field-col" id="apiModelGroup">
+          <label class="mini-label" for="apiModelInput">模型名称</label>
+          <input type="text" id="apiModelInput" class="control" placeholder="deepseek-chat">
+          <div class="model-chips" id="modelChips"></div>
+        </div>
+
+        <div class="field-col" id="apiPromptStyleGroup">
+          <label class="mini-label" for="apiPromptStyleSelect">翻译风格</label>
+          <select id="apiPromptStyleSelect" class="control"></select>
+        </div>
+
+        <div class="field-col" id="apiCustomPromptGroup">
+          <label class="mini-label" for="apiCustomPromptInput">自定义 System Prompt（可选，留空按上方风格）</label>
+          <textarea id="apiCustomPromptInput" class="control textarea" rows="2" placeholder="留空即可获得自然口语与游戏黑话翻译"></textarea>
+        </div>
+
+        <label class="toggle-row compact-top">
+          <span>API 报错/限流时自动回退免费 Google/Edge</span>
+          <input type="checkbox" id="apiFallbackCheck">
+        </label>
+
+        <div class="api-btn-row">
+          <button type="button" class="btn btn-primary" id="saveAndUseApiBtn">保存并设为当前引擎</button>
+          <button type="button" class="btn btn-ghost" id="saveOnlyApiBtn" title="保持免费引擎自动翻译，仅在悬停单条消息时点击精翻">仅保存(悬停精翻)</button>
+        </div>
+
+        <button type="button" class="btn btn-sm btn-outline btn-block" id="testApiBtn">测试此 API 接口连通性（实测翻译）</button>
+        <div class="test-output" id="apiTestOutput" hidden></div>
+      </section>
+    </div>
+
+    <footer class="footer">
+      Key 仅保存在浏览器本地 · 快捷键 <kbd>Alt</kbd>+<kbd>T</kbd> 翻译输入框
+    </footer>
+  </div>
+
+  <script src="shared/config.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
