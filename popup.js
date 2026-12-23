@@ -4,10 +4,19 @@
   'use strict';
 
   const cfg = globalThis.DCTConfig;
+  const BUILTIN_FREE_ORIGINS = new Set([
+    'https://translate.googleapis.com/*',
+    'https://clients5.google.com/*',
+    'https://edge.microsoft.com/*'
+  ]);
+
   let settings = cfg.mergeSettings({});
   let activeTabId = null;
   let pageContext = null;
   let selectedProviderId = 'deepseek';
+  let bannerRenderSeq = 0;
+  let bannerActionMode = 'config'; // 'config' | 'grant'
+  let bannerPendingPattern = null;
 
   const els = {
     enabledToggle: document.getElementById('enabledToggle'),
@@ -61,6 +70,8 @@
     const isApi = tabName === 'api';
     els.tabGeneralBtn.classList.toggle('active', !isApi);
     els.tabApiBtn.classList.toggle('active', isApi);
+    els.tabGeneralBtn.setAttribute('aria-selected', String(!isApi));
+    els.tabApiBtn.setAttribute('aria-selected', String(isApi));
     els.panelGeneral.hidden = isApi;
     els.panelApi.hidden = !isApi;
   }
@@ -113,6 +124,100 @@
     }
   }
 
+  function getProviderEndpoint(providerId, profile) {
+    const meta = cfg.getApiProviderMeta(providerId);
+    const prof = profile || {};
+    return meta.protocol === 'deepl'
+      ? cfg.normalizeDeepLUrl(prof.baseUrl, prof.apiKey)
+      : cfg.normalizeCustomApiUrl(prof.baseUrl || meta.defaultBaseUrl);
+  }
+
+  async function checkHostPermission(pattern) {
+    if (!pattern) return false;
+    try {
+      return await chrome.permissions.contains({ origins: [pattern] });
+    } catch {
+      return false;
+    }
+  }
+
+  async function requestHostPermission(pattern, skipContainsCheck = false) {
+    if (!pattern) {
+      return { ok: false, error: 'Base URL 格式无效，请以 https:// 或本机 http://localhost 开头' };
+    }
+    try {
+      if (!skipContainsCheck) {
+        const has = await chrome.permissions.contains({ origins: [pattern] });
+        if (has) return { ok: true, alreadyGranted: true };
+      }
+      const granted = await chrome.permissions.request({ origins: [pattern] });
+      if (!granted) {
+        return { ok: false, error: `未授予访问 ${pattern} 的网络权限` };
+      }
+      return { ok: true, alreadyGranted: false };
+    } catch (err) {
+      return { ok: false, error: err?.message || '请求接口域名权限失败' };
+    }
+  }
+
+  async function revokeUnusedOriginPermission(oldPattern, newPattern) {
+    if (!oldPattern || oldPattern === newPattern) return;
+    if (BUILTIN_FREE_ORIGINS.has(oldPattern)) return;
+
+    // Keep permission if any other configured provider still uses the same origin
+    for (const p of cfg.API_PROVIDERS) {
+      if (p.id === selectedProviderId) continue;
+      if (!cfg.isProviderConfigured(settings, p.id)) continue;
+      const otherEndpoint = getProviderEndpoint(p.id, settings.apiProfiles?.[p.id]);
+      if (cfg.getOriginPattern(otherEndpoint) === oldPattern) {
+        return;
+      }
+    }
+
+    try {
+      await chrome.permissions.remove({ origins: [oldPattern] });
+    } catch {
+      // Non-fatal: permission may not have been granted or may be required
+    }
+  }
+
+  async function saveTempDraft(providerId, prof) {
+    if (!chrome.storage?.session) return;
+    try {
+      await chrome.storage.session.set({
+        [cfg.STORAGE_KEYS.POPUP_DRAFT]: { providerId, profile: prof, ts: Date.now() }
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  async function clearTempDraft() {
+    if (!chrome.storage?.session) return;
+    try {
+      await chrome.storage.session.remove(cfg.STORAGE_KEYS.POPUP_DRAFT);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function consumeTempDraft() {
+    if (!chrome.storage?.session) return null;
+    try {
+      const res = await chrome.storage.session.get(cfg.STORAGE_KEYS.POPUP_DRAFT);
+      const draft = res && res[cfg.STORAGE_KEYS.POPUP_DRAFT];
+      if (!draft || typeof draft !== 'object') return null;
+      // Ignore stale drafts older than 10 minutes
+      if (Date.now() - (draft.ts || 0) > 10 * 60 * 1000) {
+        await clearTempDraft();
+        return null;
+      }
+      return draft;
+    } catch {
+      return null;
+    }
+  }
+
   function renderProviderGrid() {
     els.providerGrid.innerHTML = '';
     for (const p of cfg.API_PROVIDERS) {
@@ -152,9 +257,9 @@
     els.apiReadyDot.hidden = !cfg.getConfiguredApiProvider(settings);
   }
 
-  function renderProviderForm() {
+  function renderProviderForm(draftOverride) {
     const meta = cfg.getApiProviderMeta(selectedProviderId);
-    const prof = settings.apiProfiles?.[selectedProviderId] || {};
+    const prof = draftOverride || settings.apiProfiles?.[selectedProviderId] || {};
     const isDeepL = meta.protocol === 'deepl';
 
     els.providerHint.textContent = `${meta.name}：${meta.docHint}`;
@@ -192,10 +297,13 @@
     els.apiFallbackCheck.checked = settings.apiFallbackToFree;
   }
 
-  function renderEngineApiBanner() {
+  async function renderEngineApiBanner() {
+    const seq = ++bannerRenderSeq;
     const parsed = cfg.parseEngineId(settings.engine);
     if (parsed.kind !== 'api') {
       els.engineApiBanner.hidden = true;
+      bannerActionMode = 'config';
+      bannerPendingPattern = null;
       return;
     }
 
@@ -204,16 +312,51 @@
     const prof = settings.apiProfiles?.[parsed.providerId] || {};
     els.engineApiBanner.hidden = false;
 
-    if (configured) {
-      els.engineApiBanner.className = 'api-status-banner ready';
-      const detail = meta.protocol === 'deepl' ? meta.name : `${meta.name} · ${prof.model || meta.defaultModel}`;
-      els.engineApiBannerText.textContent = `✓ 已就绪：${detail}`;
-      els.gotoApiConfigBtn.textContent = '修改配置';
-    } else {
+    if (!configured) {
+      bannerActionMode = 'config';
+      bannerPendingPattern = null;
       els.engineApiBanner.className = 'api-status-banner warn';
-      els.engineApiBannerText.textContent = `⚠ ${meta.name} 尚未填写 API Key`;
-      els.gotoApiConfigBtn.textContent = '去填写 Key →';
+      const missingKey = meta.requiresKey && !(prof.apiKey || '').trim();
+      if (missingKey) {
+        els.engineApiBannerText.textContent = `⚠ ${meta.name} 尚未填写 API Key`;
+        els.gotoApiConfigBtn.textContent = '去填写 Key →';
+      } else {
+        els.engineApiBannerText.textContent = `⚠ ${meta.name} 尚未填写 Base URL 或模型名`;
+        els.gotoApiConfigBtn.textContent = '去完善配置 →';
+      }
+      return;
     }
+
+    const endpoint = getProviderEndpoint(parsed.providerId, prof);
+    const urlCheck = cfg.validateApiEndpointUrl(endpoint);
+    if (!urlCheck.ok) {
+      bannerActionMode = 'config';
+      bannerPendingPattern = null;
+      els.engineApiBanner.className = 'api-status-banner warn';
+      els.engineApiBannerText.textContent = `⚠ ${meta.name} Base URL 无效或非 HTTPS`;
+      els.gotoApiConfigBtn.textContent = '修改配置 →';
+      return;
+    }
+
+    const pattern = cfg.getOriginPattern(urlCheck.url);
+    const hasPerm = await checkHostPermission(pattern);
+    if (seq !== bannerRenderSeq) return;
+
+    if (!hasPerm) {
+      bannerActionMode = 'grant';
+      bannerPendingPattern = pattern;
+      els.engineApiBanner.className = 'api-status-banner warn';
+      els.engineApiBannerText.textContent = `⚠ ${meta.name} 需授予域名访问权限 (${pattern})`;
+      els.gotoApiConfigBtn.textContent = '立即授权';
+      return;
+    }
+
+    bannerActionMode = 'config';
+    bannerPendingPattern = null;
+    els.engineApiBanner.className = 'api-status-banner ready';
+    const detail = meta.protocol === 'deepl' ? meta.name : `${meta.name} · ${prof.model || meta.defaultModel}`;
+    els.engineApiBannerText.textContent = `✓ 已就绪：${detail}`;
+    els.gotoApiConfigBtn.textContent = '修改配置';
   }
 
   function renderSettingsToUi() {
@@ -254,11 +397,30 @@
     }
   }
 
-  async function saveSettings() {
-    await chrome.storage.sync.set({ [cfg.STORAGE_KEYS.SETTINGS]: settings });
-    renderEngineApiBanner();
-    renderProviderGrid();
-    renderChannelCard();
+  async function saveGeneralSettings(outputEl = els.testOutput) {
+    try {
+      await cfg.saveSyncSettings(chrome.storage, settings);
+      await renderEngineApiBanner();
+      renderProviderGrid();
+      renderChannelCard();
+      return true;
+    } catch (err) {
+      showBoxMsg(outputEl, `✕ 保存设置失败：${err?.message || err}`, false);
+      return false;
+    }
+  }
+
+  async function saveApiSettings(outputEl = els.apiTestOutput) {
+    try {
+      await cfg.saveFullSettings(chrome.storage, settings);
+      await renderEngineApiBanner();
+      renderProviderGrid();
+      renderChannelCard();
+      return true;
+    } catch (err) {
+      showBoxMsg(outputEl, `✕ 保存 API 配置失败：${err?.message || err}`, false);
+      return false;
+    }
   }
 
   function readCurrentProviderForm() {
@@ -269,31 +431,6 @@
       model: meta.protocol === 'deepl' ? '' : (els.apiModelInput.value.trim() || meta.defaultModel),
       systemPrompt: meta.protocol === 'deepl' ? '' : els.apiCustomPromptInput.value.trim()
     };
-  }
-
-  async function ensureHostPermissionForProvider(providerId, profile) {
-    const meta = cfg.getApiProviderMeta(providerId);
-    const endpoint =
-      meta.protocol === 'deepl'
-        ? cfg.normalizeDeepLUrl(profile.baseUrl, profile.apiKey)
-        : cfg.normalizeCustomApiUrl(profile.baseUrl || meta.defaultBaseUrl);
-
-    const pattern = cfg.getOriginPattern(endpoint);
-    if (!pattern) {
-      return { ok: false, error: 'Base URL 格式无效，请以 https:// 或 http:// 开头' };
-    }
-
-    try {
-      const has = await chrome.permissions.contains({ origins: [pattern] });
-      if (has) return { ok: true };
-      const granted = await chrome.permissions.request({ origins: [pattern] });
-      if (!granted) {
-        return { ok: false, error: `未授予访问 ${pattern} 的网络权限` };
-      }
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, error: err?.message || '请求接口域名权限失败' };
-    }
   }
 
   function showBoxMsg(el, text, isOk) {
@@ -319,7 +456,7 @@
     try {
       const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
       const tab = tabs && tabs[0];
-      if (!tab || !tab.id || !tab.url || !/https:\/\/(?:ptb\.|canary\.)?discord\.com\//i.test(tab.url)) {
+      if (!tab || !tab.id || !cfg.isDiscordUrl(tab.url)) {
         return;
       }
       activeTabId = tab.id;
@@ -343,12 +480,26 @@
       return;
     }
 
-    const perm = await ensureHostPermissionForProvider(selectedProviderId, prof);
-    if (!perm.ok) {
-      showBoxMsg(els.apiTestOutput, perm.error, false);
+    const endpoint = getProviderEndpoint(selectedProviderId, prof);
+    const urlCheck = cfg.validateApiEndpointUrl(endpoint);
+    if (!urlCheck.ok) {
+      showBoxMsg(els.apiTestOutput, urlCheck.error, false);
+      els.apiBaseUrlInput.focus();
       return;
     }
 
+    if (meta.protocol !== 'deepl' && !prof.model) {
+      showBoxMsg(els.apiTestOutput, `请先填写 ${meta.name} 的模型名称。`, false);
+      els.apiModelInput.focus();
+      return;
+    }
+
+    const prevProf = settings.apiProfiles?.[selectedProviderId] || {};
+    const oldPattern = cfg.getOriginPattern(getProviderEndpoint(selectedProviderId, prevProf));
+    const newPattern = cfg.getOriginPattern(urlCheck.url);
+
+    // CRITICAL MV3 FIX: Persist API key/profile & settings BEFORE calling chrome.permissions.request()
+    // so if Chrome closes the popup to show the native permission dialog, no configuration is lost!
     settings.apiProfiles[selectedProviderId] = prof;
     settings.apiPromptStyle = els.apiPromptStyleSelect.value || 'casual';
     settings.apiFallbackToFree = els.apiFallbackCheck.checked;
@@ -359,7 +510,28 @@
       els.engineSelect.value = settings.engine;
     }
 
-    await saveSettings();
+    const saved = await saveApiSettings(els.apiTestOutput);
+    if (!saved) return;
+    await clearTempDraft();
+
+    // Best-effort revoke unused previous optional host permission if base URL origin changed
+    await revokeUnusedOriginPermission(oldPattern, newPattern);
+
+    const hasPerm = await checkHostPermission(newPattern);
+    if (!hasPerm) {
+      showBoxMsg(els.apiTestOutput, `✓ 配置已保存，正在申请访问 ${newPattern} 的网络权限...`, true);
+      const perm = await requestHostPermission(newPattern);
+      await renderEngineApiBanner();
+      if (!perm.ok) {
+        showBoxMsg(
+          els.apiTestOutput,
+          `配置已保存，但${perm.error}。可在常规页点击「立即授权」重试。`,
+          false
+        );
+        return;
+      }
+    }
+
     showBoxMsg(
       els.apiTestOutput,
       switchEngineToThis
@@ -373,7 +545,19 @@
     els.tabGeneralBtn.addEventListener('click', () => switchTab('general'));
     els.tabApiBtn.addEventListener('click', () => switchTab('api'));
 
-    els.gotoApiConfigBtn.addEventListener('click', () => {
+    els.gotoApiConfigBtn.addEventListener('click', async () => {
+      if (bannerActionMode === 'grant' && bannerPendingPattern) {
+        const targetPattern = bannerPendingPattern;
+        const perm = await requestHostPermission(targetPattern, true);
+        await renderEngineApiBanner();
+        if (perm.ok) {
+          showBoxMsg(els.testOutput, `✓ 已授予 ${targetPattern} 网络访问权限。`, true);
+        } else {
+          showBoxMsg(els.testOutput, `✕ ${perm.error}`, false);
+        }
+        return;
+      }
+
       const parsed = cfg.parseEngineId(settings.engine);
       if (parsed.kind === 'api' && parsed.providerId) {
         selectedProviderId = parsed.providerId;
@@ -381,22 +565,27 @@
       renderProviderGrid();
       renderProviderForm();
       switchTab('api');
-      els.apiKeyInput.focus();
+      const meta = cfg.getApiProviderMeta(selectedProviderId);
+      if (meta.requiresKey) {
+        els.apiKeyInput.focus();
+      } else {
+        els.apiBaseUrlInput.focus();
+      }
     });
 
     els.enabledToggle.addEventListener('change', async () => {
       settings.enabled = els.enabledToggle.checked;
-      await saveSettings();
+      await saveGeneralSettings();
     });
 
     els.modeSelect.addEventListener('change', async () => {
       settings.mode = els.modeSelect.value;
-      await saveSettings();
+      await saveGeneralSettings();
     });
 
     els.targetLangSelect.addEventListener('change', async () => {
       settings.targetLang = els.targetLangSelect.value;
-      await saveSettings();
+      await saveGeneralSettings();
     });
 
     els.engineSelect.addEventListener('change', async () => {
@@ -408,32 +597,42 @@
         renderProviderGrid();
         renderProviderForm();
       }
-      await saveSettings();
+      await saveGeneralSettings();
     });
 
     els.skipSameLangCheck.addEventListener('change', async () => {
       settings.skipSameLang = els.skipSameLangCheck.checked;
-      await saveSettings();
+      await saveGeneralSettings();
     });
 
     els.showBadgeCheck.addEventListener('change', async () => {
       settings.showBadge = els.showBadgeCheck.checked;
-      await saveSettings();
+      await saveGeneralSettings();
     });
 
     els.showHoverBtnCheck.addEventListener('change', async () => {
       settings.showHoverButton = els.showHoverBtnCheck.checked;
-      await saveSettings();
+      await saveGeneralSettings();
     });
 
     els.enableInputTransCheck.addEventListener('change', async () => {
       settings.enableInputTranslator = els.enableInputTransCheck.checked;
-      await saveSettings();
+      await saveGeneralSettings();
     });
 
     els.sendTargetLangSelect.addEventListener('change', async () => {
       settings.sendTargetLang = els.sendTargetLangSelect.value;
-      await saveSettings();
+      await saveGeneralSettings();
+    });
+
+    els.apiPromptStyleSelect.addEventListener('change', async () => {
+      settings.apiPromptStyle = els.apiPromptStyleSelect.value || 'casual';
+      await saveGeneralSettings(els.apiTestOutput);
+    });
+
+    els.apiFallbackCheck.addEventListener('change', async () => {
+      settings.apiFallbackToFree = els.apiFallbackCheck.checked;
+      await saveGeneralSettings(els.apiTestOutput);
     });
 
     els.toggleKeyVisBtn.addEventListener('click', () => {
@@ -455,10 +654,24 @@
         return;
       }
 
-      const perm = await ensureHostPermissionForProvider(selectedProviderId, prof);
-      if (!perm.ok) {
-        showBoxMsg(els.apiTestOutput, perm.error, false);
+      const endpoint = getProviderEndpoint(selectedProviderId, prof);
+      const urlCheck = cfg.validateApiEndpointUrl(endpoint);
+      if (!urlCheck.ok) {
+        showBoxMsg(els.apiTestOutput, urlCheck.error, false);
+        els.apiBaseUrlInput.focus();
         return;
+      }
+
+      const pattern = cfg.getOriginPattern(urlCheck.url);
+      const hasPerm = await checkHostPermission(pattern);
+      if (!hasPerm) {
+        // Preserve typed form in session storage in case Chrome closes popup during permission prompt
+        await saveTempDraft(selectedProviderId, prof);
+        const perm = await requestHostPermission(pattern);
+        if (!perm.ok) {
+          showBoxMsg(els.apiTestOutput, perm.error, false);
+          return;
+        }
       }
 
       els.testApiBtn.disabled = true;
@@ -521,14 +734,18 @@
           settings.disabledChannels = settings.disabledChannels.filter((id) => id !== cid);
         }
       }
-      await saveSettings();
+      await saveGeneralSettings();
     });
 
     els.retranslateBtn.addEventListener('click', async () => {
       if (!activeTabId) return;
       try {
-        await chrome.tabs.sendMessage(activeTabId, { type: 'RETRANSLATE_PAGE' });
-        showBoxMsg(els.testOutput, '✓ 已触发重新翻译当前页面消息。', true);
+        const res = await chrome.tabs.sendMessage(activeTabId, { type: 'RETRANSLATE_PAGE' });
+        if (res && res.ok) {
+          showBoxMsg(els.testOutput, '✓ 已触发重新翻译当前页面消息。', true);
+        } else {
+          showBoxMsg(els.testOutput, res?.error || '未能触发重新翻译。', false);
+        }
       } catch {
         showBoxMsg(els.testOutput, '请先刷新 Discord 标签页后再试。', false);
       }
@@ -537,8 +754,12 @@
     els.openInputBtn.addEventListener('click', async () => {
       if (!activeTabId) return;
       try {
-        await chrome.tabs.sendMessage(activeTabId, { type: 'OPEN_INPUT_TRANSLATOR' });
-        window.close();
+        const res = await chrome.tabs.sendMessage(activeTabId, { type: 'OPEN_INPUT_TRANSLATOR' });
+        if (res && res.ok) {
+          window.close();
+        } else {
+          showBoxMsg(els.testOutput, res?.error || '当前页面未找到 Discord 输入框，请先进入频道。', false);
+        }
       } catch {
         showBoxMsg(els.testOutput, '请先打开具体的 Discord 聊天频道后再试。', false);
       }
@@ -551,7 +772,17 @@
       const parsed = cfg.parseEngineId(settings.engine);
       if (parsed.kind === 'api') {
         const prof = settings.apiProfiles?.[parsed.providerId] || {};
-        const perm = await ensureHostPermissionForProvider(parsed.providerId, prof);
+        const endpoint = getProviderEndpoint(parsed.providerId, prof);
+        const urlCheck = cfg.validateApiEndpointUrl(endpoint);
+        if (!urlCheck.ok) {
+          showBoxMsg(els.testOutput, urlCheck.error, false);
+          els.testBtn.disabled = false;
+          els.testBtn.textContent = '测试当前引擎';
+          return;
+        }
+        const pattern = cfg.getOriginPattern(urlCheck.url);
+        const perm = await requestHostPermission(pattern);
+        await renderEngineApiBanner();
         if (!perm.ok) {
           showBoxMsg(els.testOutput, perm.error, false);
           els.testBtn.disabled = false;
@@ -595,22 +826,42 @@
     });
 
     els.clearCacheBtn.addEventListener('click', async () => {
-      await chrome.runtime.sendMessage({ type: 'CLEAR_CACHE' });
-      showBoxMsg(els.testOutput, '✓ 本地翻译缓存已清空。', true);
-      refreshStats();
+      try {
+        const res = await chrome.runtime.sendMessage({ type: 'CLEAR_CACHE' });
+        if (res && res.ok) {
+          showBoxMsg(els.testOutput, '✓ 本地翻译缓存已清空。', true);
+          refreshStats();
+        } else {
+          showBoxMsg(els.testOutput, `✕ 清空缓存失败：${res?.error || '未知错误'}`, false);
+        }
+      } catch (err) {
+        showBoxMsg(els.testOutput, `✕ 清空缓存异常：${err?.message || err}`, false);
+      }
     });
   }
 
   async function init() {
     populateSelects();
-    const stored = await chrome.storage.sync.get(cfg.STORAGE_KEYS.SETTINGS);
-    settings = cfg.mergeSettings(stored[cfg.STORAGE_KEYS.SETTINGS]);
+    try {
+      settings = await cfg.loadFullSettings(chrome.storage);
+    } catch {
+      settings = cfg.mergeSettings({});
+    }
 
     // Default the API tab selection to the active or preferred API provider (DeepSeek by default)
     const parsed = cfg.parseEngineId(settings.engine);
     selectedProviderId = parsed.providerId || settings.preferredApiProvider || 'deepseek';
 
+    const pendingDraft = await consumeTempDraft();
     renderSettingsToUi();
+    if (pendingDraft && pendingDraft.providerId && pendingDraft.profile) {
+      selectedProviderId = pendingDraft.providerId;
+      renderProviderGrid();
+      renderProviderForm(pendingDraft.profile);
+      switchTab('api');
+      showBoxMsg(els.apiTestOutput, '已恢复授权前填写的 API 表单，请点击保存或重新测试。', true);
+    }
+
     bindEvents();
     await Promise.all([refreshStats(), queryActiveDiscordTab()]);
   }

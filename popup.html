@@ -27,15 +27,15 @@
 
     <!-- Two-Tab Navigation -->
     <nav class="tabs" role="tablist">
-      <button type="button" class="tab-btn active" id="tabGeneralBtn" data-tab="general">常规翻译</button>
-      <button type="button" class="tab-btn" id="tabApiBtn" data-tab="api">
+      <button type="button" role="tab" aria-selected="true" aria-controls="panelGeneral" class="tab-btn active" id="tabGeneralBtn" data-tab="general">常规翻译</button>
+      <button type="button" role="tab" aria-selected="false" aria-controls="panelApi" class="tab-btn" id="tabApiBtn" data-tab="api">
         API 接口（DeepSeek 等）
         <span class="tab-dot" id="apiReadyDot" hidden></span>
       </button>
     </nav>
 
     <!-- ==================== TAB 1: GENERAL ==================== -->
-    <div class="tab-panel" id="panelGeneral">
+    <div class="tab-panel" id="panelGeneral" role="tabpanel" aria-labelledby="tabGeneralBtn">
       <!-- Active Discord Channel Quick Controls -->
       <section class="card channel-card" id="channelCard" hidden>
         <div class="channel-top">
@@ -115,7 +115,7 @@
     </div>
 
     <!-- ==================== TAB 2: API PROVIDERS ==================== -->
-    <div class="tab-panel" id="panelApi" hidden>
+    <div class="tab-panel" id="panelApi" role="tabpanel" aria-labelledby="tabApiBtn" hidden>
       <section class="card">
         <div class="section-title">选择 API 服务商（每个接口独立保存配置）</div>
         <div class="provider-grid" id="providerGrid"></div>

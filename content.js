@@ -7,13 +7,14 @@
   window.__DCT_INITIALIZED__ = true;
 
   const cfg = globalThis.DCTConfig;
-  let settings = cfg.mergeSettings({});
+  let settings = cfg.mergeSanitizedSettings({});
   let currentUrl = location.href;
   let currentChannelId = cfg.extractChannelIdFromUrl(location.href);
 
-  // WeakMap<HTMLElement, { lastText, targetLang, engine, status, boxEl, triggerEl, hiddenByUser, detectedLang }>
+  // WeakMap<HTMLElement, { lastText, targetLang, engine, status, boxEl, triggerEl, hiddenByUser, detectedLang, translatedText, requestSeq }>
   const messageStates = new WeakMap();
-  const observedElements = new Set();
+  // WeakSet avoids leaking detached Discord virtual-scroll DOM nodes
+  const observedElements = new WeakSet();
 
   // Per-channel detected foreign language tally for smart reply translation
   const channelLangHistory = new Map(); // channelId -> Map<langCode, count>
@@ -22,13 +23,15 @@
   let inputFabEl = null;
   let inputPopoverEl = null;
   let inputPopoverOpen = false;
-  let lastDraftTranslation = '';
+  let draftRequestSeq = 0;
+  let lastFocusedChatEditor = null;
+  let configSyncSeq = 0;
 
   let intersectionObserver = null;
   let mutationObserver = null;
   let scanTimer = null;
 
-  // -------------------- Messaging & Settings --------------------
+  // -------------------- Messaging & Sanitized Settings --------------------
 
   function sendRuntimeMessage(msg) {
     return new Promise((resolve) => {
@@ -47,12 +50,12 @@
   }
 
   async function loadSettings() {
-    try {
-      const stored = await chrome.storage.sync.get(cfg.STORAGE_KEYS.SETTINGS);
-      settings = cfg.mergeSettings(stored[cfg.STORAGE_KEYS.SETTINGS]);
-    } catch {
-      settings = cfg.mergeSettings({});
+    const res = await sendRuntimeMessage({ type: 'GET_CONFIG' });
+    if (res && res.ok && res.config) {
+      settings = cfg.mergeSanitizedSettings(res.config);
+      return true;
     }
+    return false;
   }
 
   function isCurrentChannelActive() {
@@ -60,7 +63,6 @@
   }
 
   function getChannelDisplayName() {
-    // Discord usually sets title like "(1) Discord | #chat | Server Name" or "#chat" in header h1
     const h1 = document.querySelector('h1[class*="title_"], h2[class*="title_"]');
     if (h1 && h1.textContent && h1.textContent.trim()) {
       return h1.textContent.trim();
@@ -102,13 +104,11 @@
   function isValidMessageContentEl(el) {
     if (!(el instanceof HTMLElement)) return false;
     if (!el.id || !el.id.startsWith('message-content-')) return false;
-    // Skip reply preview snippets (single-line quoted previews above messages)
     const cls = typeof el.className === 'string' ? el.className : '';
     if (cls.includes('repliedTextContent')) return false;
     if (el.closest('[id^="message-reply-context-"]') || el.closest('[class*="repliedMessage"]')) {
       return false;
     }
-    // Skip active message editor textboxes
     if (el.closest('[role="textbox"]') || el.isContentEditable) return false;
     return true;
   }
@@ -126,7 +126,7 @@
       const tag = node.tagName;
       const cls = typeof node.className === 'string' ? node.className : '';
 
-      // Skip injected UI, timestamps, "(edited)" markers, code blocks
+      // Skip injected UI, timestamps, "(edited)" markers, code blocks, inline code, and spoilers
       if (
         cls.includes('dct-') ||
         tag === 'TIME' ||
@@ -137,13 +137,17 @@
         return;
       }
 
+      if (tag === 'CODE' || cls.toLowerCase().includes('spoiler') || node.matches?.('[class*="spoiler"]')) {
+        parts.push(' ');
+        return;
+      }
+
       if (tag === 'BR') {
         parts.push('\n');
         return;
       }
 
       if (tag === 'IMG') {
-        // Keep space separator around custom emojis without sending ":custom_emoji:"
         if (cls.includes('emoji')) {
           parts.push(' ');
         }
@@ -153,7 +157,6 @@
       if (tag === 'A') {
         const href = node.getAttribute('href') || '';
         const text = (node.textContent || '').trim();
-        // Skip raw URLs; keep readable masked link labels
         if (!text || /^https?:\/\//i.test(text) || text === href) {
           parts.push(' ');
           return;
@@ -187,11 +190,23 @@
         triggerEl: null,
         hiddenByUser: false,
         detectedLang: '',
-        translatedText: ''
+        translatedText: '',
+        requestSeq: 0
       };
       messageStates.set(contentEl, st);
     }
     return st;
+  }
+
+  function resolveLiveMessageEl(msgId, fallbackEl) {
+    if (msgId) {
+      const live = document.getElementById(msgId);
+      if (live && isValidMessageContentEl(live)) return live;
+    }
+    if (fallbackEl && fallbackEl.isConnected && isValidMessageContentEl(fallbackEl)) {
+      return fallbackEl;
+    }
+    return null;
   }
 
   function removeTranslationBox(contentEl) {
@@ -200,7 +215,6 @@
       st.boxEl.remove();
       st.boxEl = null;
     }
-    // Also clean any orphan node keyed by this element's ID
     const parent = contentEl?.parentElement;
     if (parent && contentEl.id) {
       const existing = parent.querySelector(`.dct-translation[data-dct-for="${CSS.escape(contentEl.id)}"]`);
@@ -226,11 +240,13 @@
     const box = document.createElement('div');
     box.className = 'dct-translation';
     box.dataset.dctFor = contentEl.id;
-    // Appending as last child of `contents_` places the translation directly under the
-    // message text and above attachments/images while staying safe for React reconciliation.
     parent.appendChild(box);
     st.boxEl = box;
     return box;
+  }
+
+  function shouldShowHoverTrigger() {
+    return Boolean(settings.enabled && (settings.showHoverButton || settings.mode === 'manual'));
   }
 
   function ensureHoverTrigger(contentEl) {
@@ -238,19 +254,24 @@
     const parent = contentEl.parentElement;
     if (!parent) return;
 
-    const shouldShow = settings.showHoverButton || settings.mode === 'manual';
-    if (!shouldShow) {
+    if (!shouldShowHoverTrigger()) {
       if (st.triggerEl) {
         st.triggerEl.remove();
         st.triggerEl = null;
       }
+      const existing = parent.querySelector(`.dct-trigger-anchor[data-dct-for="${CSS.escape(contentEl.id)}"]`);
+      if (existing) existing.remove();
       return;
     }
 
     if (st.triggerEl && st.triggerEl.isConnected) return;
 
     const li = contentEl.closest('li[id^="chat-messages-"]') || parent;
-    if (li.querySelector(`.dct-trigger-anchor[data-dct-for="${CSS.escape(contentEl.id)}"]`)) return;
+    const existingAnchor = li.querySelector(`.dct-trigger-anchor[data-dct-for="${CSS.escape(contentEl.id)}"]`);
+    if (existingAnchor) {
+      st.triggerEl = existingAnchor;
+      return;
+    }
 
     const anchor = document.createElement('div');
     anchor.className = 'dct-trigger-anchor';
@@ -265,18 +286,22 @@
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      const currentState = getOrCreateState(contentEl);
+      if (!settings.enabled) return;
+      // Dynamically resolve live element by ID in case React re-mounted contentEl on message edit
+      const liveEl = resolveLiveMessageEl(anchor.dataset.dctFor, null);
+      if (!liveEl) return;
+      const currentState = getOrCreateState(liveEl);
       if (currentState.boxEl && currentState.boxEl.isConnected && currentState.status === 'done') {
         currentState.hiddenByUser = true;
-        removeTranslationBox(contentEl);
+        currentState.requestSeq++;
+        removeTranslationBox(liveEl);
         return;
       }
       currentState.hiddenByUser = false;
-      translateMessageElement(contentEl, { manual: true, forceRefresh: currentState.status === 'error' });
+      translateMessageElement(liveEl, { manual: true, forceRefresh: currentState.status === 'error' });
     });
 
     anchor.appendChild(btn);
-    // Append zero-height relative anchor without modifying Discord's own `.contents_` position/classes
     parent.appendChild(anchor);
     st.triggerEl = anchor;
   }
@@ -292,6 +317,7 @@
     const box = ensureTranslationBox(contentEl);
     if (!box) return;
 
+    const msgId = contentEl.id;
     box.className = 'dct-translation dct-done';
     box.textContent = '';
 
@@ -343,7 +369,7 @@
       }
     });
 
-    // Optional on-demand AI refine button when user has a configured API key (e.g., DeepSeek) while using free engine
+    // Optional on-demand AI refine button when user has a configured API provider while using free engine
     const configuredApiPid = cfg.getConfiguredApiProvider(settings);
     const isAlreadyThisApi = configuredApiPid && result.engineUsed === `api:${configuredApiPid}`;
     if (configuredApiPid && !isAlreadyThisApi) {
@@ -356,7 +382,9 @@
       aiBtn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        translateMessageElement(contentEl, {
+        const liveEl = resolveLiveMessageEl(msgId, contentEl);
+        if (!liveEl) return;
+        translateMessageElement(liveEl, {
           manual: true,
           forceRefresh: true,
           engineOverride: `api:${configuredApiPid}`,
@@ -376,13 +404,15 @@
     retryBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      const liveEl = resolveLiveMessageEl(msgId, contentEl);
+      if (!liveEl) return;
       const altEngine =
         parsedCurrent.kind === 'api'
           ? settings.engine
           : result.engineUsed === 'google'
             ? 'microsoft'
             : 'google';
-      translateMessageElement(contentEl, {
+      translateMessageElement(liveEl, {
         manual: true,
         forceRefresh: true,
         engineOverride: altEngine,
@@ -399,9 +429,15 @@
     hideBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      const st = getOrCreateState(contentEl);
-      st.hiddenByUser = true;
-      removeTranslationBox(contentEl);
+      const liveEl = resolveLiveMessageEl(msgId, contentEl);
+      if (liveEl) {
+        const st = getOrCreateState(liveEl);
+        st.hiddenByUser = true;
+        st.requestSeq++;
+        removeTranslationBox(liveEl);
+      } else {
+        box.remove();
+      }
     });
 
     actions.appendChild(copyBtn);
@@ -412,10 +448,11 @@
     box.appendChild(actions);
   }
 
-  function renderErrorBox(contentEl, errorMsg) {
+  function renderErrorBox(contentEl, errorMsg, retryOptions = {}) {
     const box = ensureTranslationBox(contentEl);
     if (!box) return;
 
+    const msgId = contentEl.id;
     box.className = 'dct-translation dct-error';
     box.textContent = '';
 
@@ -430,7 +467,14 @@
     retryBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      translateMessageElement(contentEl, { manual: true, forceRefresh: true });
+      const liveEl = resolveLiveMessageEl(msgId, contentEl);
+      if (!liveEl) return;
+      translateMessageElement(liveEl, {
+        manual: true,
+        forceRefresh: true,
+        engineOverride: retryOptions.engineOverride || null,
+        noFallback: Boolean(retryOptions.noFallback)
+      });
     });
 
     const closeBtn = document.createElement('button');
@@ -441,7 +485,14 @@
     closeBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      removeTranslationBox(contentEl);
+      const liveEl = resolveLiveMessageEl(msgId, contentEl);
+      if (liveEl) {
+        const st = getOrCreateState(liveEl);
+        st.requestSeq++;
+        removeTranslationBox(liveEl);
+      } else {
+        box.remove();
+      }
     });
 
     box.appendChild(msgSpan);
@@ -454,6 +505,7 @@
   async function translateMessageElement(contentEl, options = {}) {
     if (!contentEl || !contentEl.isConnected) return;
     if (!isValidMessageContentEl(contentEl)) return;
+    if (!settings.enabled) return;
 
     const manual = Boolean(options.manual);
     const forceRefresh = Boolean(options.forceRefresh);
@@ -469,6 +521,7 @@
 
     const text = extractMessageText(contentEl);
     if (!text) {
+      st.requestSeq++;
       removeTranslationBox(contentEl);
       st.status = 'skipped';
       st.lastText = '';
@@ -477,7 +530,6 @@
 
     const effectiveEngine = engineOverride || settings.engine;
 
-    // Skip if already translated this exact text with current config
     if (
       !forceRefresh &&
       st.lastText === text &&
@@ -488,10 +540,10 @@
       return;
     }
 
-    // Fast heuristic skip for auto mode (manual clicks still allow forcing translation!)
     if (!manual) {
       const check = cfg.shouldSkipByHeuristic(text, settings.targetLang, settings.skipSameLang);
       if (check.skip) {
+        st.requestSeq++;
         st.lastText = text;
         st.targetLang = settings.targetLang;
         st.engine = effectiveEngine;
@@ -501,15 +553,17 @@
       }
     }
 
+    const seq = ++st.requestSeq;
+    const reqChannelId = currentChannelId;
+
     st.lastText = text;
     st.targetLang = settings.targetLang;
     st.engine = effectiveEngine;
     st.status = 'loading';
 
-    // Delay loading indicator slightly so instant cache hits don't flicker
     let loadingShown = false;
     const loadingTimer = setTimeout(() => {
-      if (st.status === 'loading' && st.lastText === text && contentEl.isConnected) {
+      if (st.requestSeq === seq && st.status === 'loading' && st.lastText === text && contentEl.isConnected) {
         loadingShown = true;
         renderLoadingBox(contentEl);
       }
@@ -523,27 +577,31 @@
         targetLang: settings.targetLang,
         engineOverride: engineOverride || undefined,
         forceRefresh,
-        noFallback
+        noFallback,
+        isAuto: !manual
       }
     });
 
     clearTimeout(loadingTimer);
 
-    // Ensure message wasn't unmounted or superseded by a newer edit while in-flight
-    if (!contentEl.isConnected || st.lastText !== text) return;
+    // Ensure message wasn't unmounted, superseded by a newer request/edit, or from a previous channel
+    if (!contentEl.isConnected || st.requestSeq !== seq || st.lastText !== text) return;
+    if (reqChannelId && currentChannelId && reqChannelId !== currentChannelId) return;
 
     if (!response || !response.ok) {
       st.status = 'error';
-      renderErrorBox(contentEl, response?.error || '网络异常');
+      renderErrorBox(contentEl, response?.error || '网络异常', {
+        engineOverride,
+        noFallback
+      });
       return;
     }
 
     if (response.detectedLang) {
       st.detectedLang = response.detectedLang;
-      recordChannelLanguage(currentChannelId, response.detectedLang);
+      recordChannelLanguage(reqChannelId, response.detectedLang);
     }
 
-    // If engine confirms message is already in target language, skip rendering in auto mode
     if (!manual && settings.skipSameLang && response.sameLanguage) {
       st.status = 'skipped';
       if (loadingShown || st.boxEl) {
@@ -570,7 +628,6 @@
         intersectionObserver.observe(contentEl);
       }
     } else if (isCurrentChannelActive() && settings.mode === 'auto') {
-      // Detect in-place edits of already observed visible messages
       const st = messageStates.get(contentEl);
       const text = extractMessageText(contentEl);
       if (st && st.lastText && text && st.lastText !== text) {
@@ -606,9 +663,20 @@
     document.querySelectorAll('[id^="message-content-"]').forEach((el) => {
       const st = messageStates.get(el);
       if (st) {
+        st.requestSeq++;
         st.boxEl = null;
         st.status = 'idle';
         st.lastText = '';
+      }
+    });
+  }
+
+  function removeAllHoverTriggers() {
+    document.querySelectorAll('.dct-trigger-anchor').forEach((anchor) => anchor.remove());
+    document.querySelectorAll('[id^="message-content-"]').forEach((el) => {
+      const st = messageStates.get(el);
+      if (st) {
+        st.triggerEl = null;
       }
     });
   }
@@ -627,11 +695,20 @@
       currentUrl = location.href;
       currentChannelId = cfg.extractChannelIdFromUrl(currentUrl);
       closeInputPopover();
-      // Reset stale observed references
-      for (const el of Array.from(observedElements)) {
+    }
+  }
+
+  function unobserveDetachedNode(node) {
+    if (!intersectionObserver || !(node instanceof HTMLElement)) return;
+    if (node.id && node.id.startsWith('message-content-') && !node.isConnected) {
+      intersectionObserver.unobserve(node);
+      return;
+    }
+    const nested = node.querySelectorAll?.('[id^="message-content-"]');
+    if (nested && nested.length > 0) {
+      for (const el of nested) {
         if (!el.isConnected) {
-          observedElements.delete(el);
-          if (intersectionObserver) intersectionObserver.unobserve(el);
+          intersectionObserver.unobserve(el);
         }
       }
     }
@@ -641,13 +718,12 @@
     intersectionObserver = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
           const el = entry.target;
           if (!el.isConnected) {
-            observedElements.delete(el);
             intersectionObserver.unobserve(el);
             continue;
           }
+          if (!entry.isIntersecting) continue;
           if (isCurrentChannelActive() && settings.mode === 'auto') {
             translateMessageElement(el);
           }
@@ -664,28 +740,34 @@
       let needsScan = false;
       for (const m of mutations) {
         if (m.type === 'childList') {
-          for (const node of m.addedNodes) {
-            if (!(node instanceof HTMLElement)) continue;
-            if (node.className && typeof node.className === 'string' && node.className.includes('dct-')) {
-              continue;
-            }
-            if (
-              (node.id && node.id.startsWith('message-content-')) ||
-              (node.id && node.id.startsWith('chat-messages-')) ||
-              node.querySelector?.('[id^="message-content-"]') ||
-              node.querySelector?.('[data-slate-editor="true"]')
-            ) {
-              needsScan = true;
-              break;
+          if (m.removedNodes && m.removedNodes.length > 0) {
+            for (const removed of m.removedNodes) {
+              unobserveDetachedNode(removed);
             }
           }
-        } else if (m.type === 'characterData') {
+          if (!needsScan) {
+            for (const node of m.addedNodes) {
+              if (!(node instanceof HTMLElement)) continue;
+              if (node.className && typeof node.className === 'string' && node.className.includes('dct-')) {
+                continue;
+              }
+              if (
+                (node.id && node.id.startsWith('message-content-')) ||
+                (node.id && node.id.startsWith('chat-messages-')) ||
+                node.querySelector?.('[id^="message-content-"]') ||
+                node.querySelector?.('[data-slate-editor="true"]')
+              ) {
+                needsScan = true;
+                break;
+              }
+            }
+          }
+        } else if (m.type === 'characterData' && !needsScan) {
           const msgEl = m.target.parentElement?.closest?.('[id^="message-content-"]');
           if (msgEl && isValidMessageContentEl(msgEl)) {
             needsScan = true;
           }
         }
-        if (needsScan) break;
       }
 
       if (needsScan || location.href !== currentUrl) {
@@ -702,16 +784,44 @@
 
   // -------------------- Input Box Outgoing Translator (Slate.js Safe) --------------------
 
+  function isChatSlateEditor(el) {
+    if (!(el instanceof HTMLElement)) return false;
+    if (el.getAttribute('role') !== 'textbox' || el.getAttribute('data-slate-editor') !== 'true') {
+      return false;
+    }
+    if (el.closest('[class*="searchBar"], [class*="search_"]')) return false;
+    return true;
+  }
+
+  function isElementVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
   function findChatEditor() {
-    // Main Discord channel chat input (exclude search box or modal editors if possible)
-    const formEditor = document.querySelector('form[class*="form_"] div[role="textbox"][data-slate-editor="true"]');
-    if (formEditor) return formEditor;
-    return document.querySelector('div[role="textbox"][data-slate-editor="true"]');
+    // 1. Prefer currently focused Slate editor (supports Thread split-view accurately)
+    const active = document.activeElement?.closest?.('div[role="textbox"][data-slate-editor="true"]');
+    if (active && isChatSlateEditor(active) && isElementVisible(active)) {
+      return active;
+    }
+    // 2. Prefer last focused Slate editor if still connected & visible
+    if (lastFocusedChatEditor && isChatSlateEditor(lastFocusedChatEditor) && isElementVisible(lastFocusedChatEditor)) {
+      return lastFocusedChatEditor;
+    }
+    // 3. Prefer visible chat form editors
+    const formEditors = document.querySelectorAll('form[class*="form_"] div[role="textbox"][data-slate-editor="true"]');
+    for (const ed of formEditors) {
+      if (isChatSlateEditor(ed) && isElementVisible(ed)) return ed;
+    }
+    if (formEditors.length > 0) return formEditors[0];
+
+    const fallback = document.querySelector('div[role="textbox"][data-slate-editor="true"]');
+    return fallback && isChatSlateEditor(fallback) ? fallback : null;
   }
 
   function readEditorText(editor) {
     if (!editor) return '';
-    // Discord Slate editor renders text inside [data-slate-string="true"] spans
     const lines = [];
     const blocks = editor.querySelectorAll('[data-slate-node="element"]');
     if (blocks.length > 0) {
@@ -723,8 +833,19 @@
     return (editor.textContent || '').replace(/\uFEFF/g, '').trim();
   }
 
-  function replaceEditorText(editor, newText) {
+  function waitNextRenderFrame() {
+    return new Promise((resolve) => {
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => setTimeout(resolve, 0));
+      } else {
+        setTimeout(resolve, 16);
+      }
+    });
+  }
+
+  async function replaceEditorText(editor, newText) {
     if (!editor) return false;
+    const expected = newText.trim();
     try {
       editor.focus();
 
@@ -745,16 +866,18 @@
       });
       editor.dispatchEvent(pasteEvent);
 
-      // Verify whether Slate accepted the pasted text
-      const afterPaste = readEditorText(editor);
-      if (afterPaste === newText.trim()) {
+      // Wait for Slate.js / React async commit before verifying so we don't duplicate via execCommand
+      await waitNextRenderFrame();
+      if (readEditorText(editor) === expected) {
         return true;
       }
 
       // Method 2: Fallback via execCommand insertText
+      editor.focus();
       document.execCommand('selectAll', false, null);
       const inserted = document.execCommand('insertText', false, newText);
-      if (inserted && readEditorText(editor) === newText.trim()) {
+      await waitNextRenderFrame();
+      if (inserted && readEditorText(editor) === expected) {
         return true;
       }
     } catch {
@@ -772,7 +895,7 @@
 
   function syncInputTranslatorVisibility() {
     const editor = findChatEditor();
-    const shouldShow = Boolean(settings.enableInputTranslator && editor);
+    const shouldShow = Boolean(settings.enabled && settings.enableInputTranslator && editor);
 
     if (!shouldShow) {
       if (inputFabEl) inputFabEl.style.display = 'none';
@@ -789,6 +912,7 @@
       inputFabEl.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
+        if (!settings.enabled || !settings.enableInputTranslator) return;
         if (inputPopoverOpen) {
           closeInputPopover();
         } else {
@@ -803,6 +927,7 @@
   }
 
   function positionInputControls() {
+    if (document.hidden || !settings.enabled || !settings.enableInputTranslator) return;
     const editor = findChatEditor();
     if (!editor || !inputFabEl) return;
     const form = editor.closest('form') || editor.parentElement;
@@ -811,6 +936,7 @@
       inputFabEl.style.display = 'none';
       return;
     }
+    inputFabEl.style.display = 'inline-flex';
     inputFabEl.style.right = `${Math.max(12, window.innerWidth - rect.right + 16)}px`;
     inputFabEl.style.bottom = `${Math.max(58, window.innerHeight - rect.top + 8)}px`;
 
@@ -822,6 +948,7 @@
 
   function closeInputPopover() {
     inputPopoverOpen = false;
+    draftRequestSeq++;
     if (inputPopoverEl) {
       inputPopoverEl.remove();
       inputPopoverEl = null;
@@ -829,8 +956,9 @@
   }
 
   async function openInputPopoverAndTranslate(customTargetLang) {
+    if (!settings.enabled || !settings.enableInputTranslator) return false;
     const editor = findChatEditor();
-    if (!editor) return;
+    if (!editor) return false;
 
     const draft = readEditorText(editor);
     const chosenTarget = customTargetLang || resolveSendTargetLang();
@@ -916,13 +1044,15 @@
     positionInputControls();
 
     async function runDraftTranslation(force = false) {
+      const reqSeq = ++draftRequestSeq;
+      const reqChannelId = currentChannelId;
       const latestDraft = readEditorText(findChatEditor());
       if (!latestDraft) {
         status.textContent = '请先在底部 Discord 输入框输入想说的话，再点击「重新翻译」或按 Alt+T。';
         textarea.value = '';
         return;
       }
-      const targetCode = select.value === 'auto' ? getDominantChannelLanguage(currentChannelId) : select.value;
+      const targetCode = select.value === 'auto' ? getDominantChannelLanguage(reqChannelId) : select.value;
       const targetInfo = cfg.getLanguageInfo(targetCode);
       status.textContent = `正在翻译为 ${targetInfo.label}...`;
       textarea.disabled = true;
@@ -933,9 +1063,15 @@
           text: latestDraft,
           sourceLang: 'auto',
           targetLang: targetCode,
-          forceRefresh: force
+          forceRefresh: force,
+          isAuto: false
         }
       });
+
+      // Drop stale response if popover was closed, channel changed, or a newer draft request ran
+      if (reqSeq !== draftRequestSeq || !inputPopoverOpen || inputPopoverEl !== pop || currentChannelId !== reqChannelId) {
+        return;
+      }
 
       textarea.disabled = false;
       if (!res || !res.ok) {
@@ -943,7 +1079,6 @@
         return;
       }
 
-      lastDraftTranslation = res.translatedText;
       textarea.value = res.translatedText;
       const engLabel =
         res.engineBadge ||
@@ -952,12 +1087,13 @@
     }
 
     select.addEventListener('change', async () => {
-      settings.sendTargetLang = select.value;
-      try {
-        await chrome.storage.sync.set({ [cfg.STORAGE_KEYS.SETTINGS]: settings });
-      } catch {
-        // non-fatal
-      }
+      const nextLang = select.value;
+      settings.sendTargetLang = nextLang;
+      // Targeted message update instead of writing the entire settings blob from content script
+      await sendRuntimeMessage({
+        type: 'UPDATE_SEND_TARGET_LANG',
+        payload: { sendTargetLang: nextLang }
+      });
       runDraftTranslation(true);
     });
 
@@ -965,7 +1101,7 @@
       const finalText = textarea.value.trim();
       if (!finalText) return;
       const ed = findChatEditor();
-      const ok = replaceEditorText(ed, finalText);
+      const ok = await replaceEditorText(ed, finalText);
       if (ok) {
         closeInputPopover();
       } else {
@@ -1008,15 +1144,28 @@
     } else {
       status.textContent = `当前发送目标：${cfg.getLanguageInfo(chosenTarget).label}。请在底部输入框打字后按 Alt+T。`;
     }
+    return true;
   }
 
-  // -------------------- Keyboard Shortcuts --------------------
+  // -------------------- Keyboard Shortcuts & Focus Tracking --------------------
 
   function setupKeyboardShortcuts() {
+    document.addEventListener(
+      'focusin',
+      (e) => {
+        const target = e.target instanceof HTMLElement ? e.target : null;
+        const editor = target?.closest?.('div[role="textbox"][data-slate-editor="true"]');
+        if (editor && isChatSlateEditor(editor)) {
+          lastFocusedChatEditor = editor;
+          positionInputControls();
+        }
+      },
+      true
+    );
+
     window.addEventListener('keydown', (e) => {
-      // Alt + T: Open / trigger outgoing input translator
       if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 't') {
-        if (!settings.enableInputTranslator) return;
+        if (!settings.enabled || !settings.enableInputTranslator) return;
         const editor = findChatEditor();
         if (!editor) return;
         e.preventDefault();
@@ -1027,47 +1176,69 @@
     });
 
     window.addEventListener('resize', positionInputControls, { passive: true });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        checkUrlChange();
+        positionInputControls();
+      }
+    });
   }
 
   // -------------------- Storage & Popup Listeners --------------------
 
+  function applyUpdatedSettings(prev, next) {
+    settings = next;
+
+    const coreChanged =
+      prev.targetLang !== settings.targetLang ||
+      prev.engine !== settings.engine ||
+      prev.skipSameLang !== settings.skipSameLang ||
+      prev.showBadge !== settings.showBadge ||
+      prev.apiPromptStyle !== settings.apiPromptStyle ||
+      prev.preferredApiProvider !== settings.preferredApiProvider ||
+      prev.apiConfigRevision !== settings.apiConfigRevision ||
+      JSON.stringify(prev.apiProfiles) !== JSON.stringify(settings.apiProfiles);
+
+    const wasActiveAuto = cfg.isChannelActive(prev, currentChannelId) && prev.mode === 'auto';
+    const isActiveAuto = isCurrentChannelActive() && settings.mode === 'auto';
+
+    if (!settings.enabled) {
+      clearAllInjectedTranslations();
+      removeAllHoverTriggers();
+      syncInputTranslatorVisibility();
+      return;
+    }
+
+    if (!isActiveAuto) {
+      clearAllInjectedTranslations();
+    } else if (coreChanged || !wasActiveAuto) {
+      // Force re-translate visible messages on config changes OR when toggling channel/extension/auto back on
+      if (coreChanged) {
+        clearAllInjectedTranslations();
+      }
+      scanVisibleMessages(true);
+    } else {
+      scanVisibleMessages(false);
+    }
+
+    if (!shouldShowHoverTrigger()) {
+      removeAllHoverTriggers();
+    } else {
+      scanVisibleMessages(false);
+    }
+
+    syncInputTranslatorVisibility();
+  }
+
   function setupListeners() {
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== 'sync' || !changes[cfg.STORAGE_KEYS.SETTINGS]) return;
+      const seq = ++configSyncSeq;
       const prev = settings;
-      settings = cfg.mergeSettings(changes[cfg.STORAGE_KEYS.SETTINGS].newValue);
-
-      const coreChanged =
-        prev.targetLang !== settings.targetLang ||
-        prev.engine !== settings.engine ||
-        prev.skipSameLang !== settings.skipSameLang ||
-        prev.showBadge !== settings.showBadge ||
-        prev.apiPromptStyle !== settings.apiPromptStyle ||
-        prev.preferredApiProvider !== settings.preferredApiProvider ||
-        JSON.stringify(prev.apiProfiles) !== JSON.stringify(settings.apiProfiles);
-
-      const activeNow = isCurrentChannelActive();
-
-      if (!activeNow || settings.mode === 'manual') {
-        clearAllInjectedTranslations();
-      } else if (coreChanged) {
-        clearAllInjectedTranslations();
-        scanVisibleMessages(true);
-      } else {
-        scanVisibleMessages(false);
-      }
-
-      // Sync hover button preference
-      document.querySelectorAll('.dct-trigger-anchor').forEach((anchor) => {
-        if (!settings.showHoverButton && settings.mode !== 'manual') {
-          anchor.remove();
-        }
+      sendRuntimeMessage({ type: 'GET_CONFIG' }).then((res) => {
+        if (seq !== configSyncSeq || !res || !res.ok || !res.config) return;
+        applyUpdatedSettings(prev, cfg.mergeSanitizedSettings(res.config));
       });
-      if (settings.showHoverButton || settings.mode === 'manual') {
-        scanVisibleMessages(false);
-      }
-
-      syncInputTranslatorVisibility();
     });
 
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -1087,6 +1258,10 @@
       }
 
       if (message.type === 'RETRANSLATE_PAGE') {
+        if (!settings.enabled) {
+          sendResponse({ ok: false, error: '全局翻译开关已关闭' });
+          return false;
+        }
         clearAllInjectedTranslations();
         scanVisibleMessages(true);
         sendResponse({ ok: true });
@@ -1094,6 +1269,15 @@
       }
 
       if (message.type === 'OPEN_INPUT_TRANSLATOR') {
+        if (!settings.enabled || !settings.enableInputTranslator) {
+          sendResponse({ ok: false, error: '输入框翻译已关闭，请先开启全局开关与输入框翻译' });
+          return false;
+        }
+        const editor = findChatEditor();
+        if (!editor) {
+          sendResponse({ ok: false, error: '当前页面未找到 Discord 输入框，请先进入频道' });
+          return false;
+        }
         openInputPopoverAndTranslate();
         sendResponse({ ok: true });
         return false;
@@ -1111,9 +1295,11 @@
     setupKeyboardShortcuts();
     setupListeners();
     scanVisibleMessages(false);
-    // Periodic lightweight check for SPA route transitions & reposition input button
+    // Periodic lightweight check for SPA route transitions & reposition input button (paused while hidden/disabled)
     setInterval(() => {
+      if (document.hidden) return;
       checkUrlChange();
+      if (!settings.enabled || !settings.enableInputTranslator) return;
       positionInputControls();
     }, 1200);
   }

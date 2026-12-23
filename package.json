@@ -1,0 +1,14 @@
+{
+  "name": "discord-free-translator",
+  "version": "1.2.0",
+  "description": "Free Chrome/Edge MV3 Discord web real-time bilingual translator with Google/Edge dual engines and multi-API support",
+  "private": true,
+  "engines": {
+    "node": ">=20.11"
+  },
+  "scripts": {
+    "test": "node --test tests/translator.test.mjs",
+    "test:live": "LIVE_TESTS=1 node --test tests/translator.test.mjs"
+  },
+  "license": "MIT"
+}
